@@ -1,5 +1,6 @@
 
 import os
+from pathlib import Path
 from dotenv import load_dotenv
 
 from fastapi import FastAPI, UploadFile, File, HTTPException
@@ -13,14 +14,22 @@ from langchain_community.embeddings import HuggingFaceEmbeddings
 from langchain_community.vectorstores import FAISS
 from langchain_google_genai import ChatGoogleGenerativeAI
 
+
+# Load environment variables
 load_dotenv()
 
+# Paths
+BASE_DIR = Path(__file__).resolve().parent.parent
+VECTOR_STORE_DIR = BASE_DIR / "vector_store"
+
+# Initialize FastAPI
 app = FastAPI(
     title="HiveMind Document Assistant",
     description="An AI-powered Document Assistant",
     version="1.0.0"
 )
 
+# CORS configuration
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173"],
@@ -29,13 +38,47 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# In-memory document database
-vector_store = None
-
-# Embedding model
+# Initialize embedding model
 embeddings = HuggingFaceEmbeddings(
     model_name="sentence-transformers/all-MiniLM-L6-v2"
 )
+
+# Persistent vector store
+vector_store = None
+
+
+def load_vector_store():
+    global vector_store
+
+    index_path = VECTOR_STORE_DIR
+
+    if index_path.exists() and (index_path / "index.faiss").exists():
+        try:
+            vector_store = FAISS.load_local(
+                str(index_path),
+                embeddings,
+                allow_dangerous_deserialization=True
+            )
+            print("Existing FAISS index loaded successfully.")
+
+        except Exception as e:
+            vector_store = None
+            print(f"Could not load existing index: {e}")
+
+    else:
+        print("No existing FAISS index found. A new one will be created.")
+
+
+def save_vector_store():
+    if vector_store is not None:
+        VECTOR_STORE_DIR.mkdir(parents=True, exist_ok=True)
+        vector_store.save_local(str(VECTOR_STORE_DIR))
+        print("FAISS index saved successfully.")
+
+
+@app.on_event("startup")
+def startup_event():
+    load_vector_store()
 
 
 class Question(BaseModel):
@@ -60,7 +103,10 @@ async def upload_document(file: UploadFile = File(...)):
     global vector_store
 
     if not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(400, "Only PDF files are supported.")
+        raise HTTPException(
+            status_code=400,
+            detail="Only PDF files are supported."
+        )
 
     try:
         reader = PdfReader(file.file)
@@ -81,7 +127,10 @@ async def upload_document(file: UploadFile = File(...)):
                 )
 
         if not documents:
-            raise HTTPException(400, "No readable text found.")
+            raise HTTPException(
+                status_code=400,
+                detail="No readable text found in the PDF."
+            )
 
         splitter = RecursiveCharacterTextSplitter(
             chunk_size=1000,
@@ -92,10 +141,14 @@ async def upload_document(file: UploadFile = File(...)):
 
         if vector_store is None:
             vector_store = FAISS.from_documents(
-                chunks, embeddings
+                chunks,
+                embeddings
             )
         else:
             vector_store.add_documents(chunks)
+
+        # Save the updated index
+        save_vector_store()
 
         return {
             "message": "Document uploaded and indexed successfully!",
@@ -106,25 +159,38 @@ async def upload_document(file: UploadFile = File(...)):
 
     except HTTPException:
         raise
+
     except Exception as e:
-        raise HTTPException(500, str(e))
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )
+
     finally:
         file.file.close()
 
 
 @app.post("/ask")
 async def ask_question(data: Question):
+
     if vector_store is None:
-        raise HTTPException(400, "Upload a document first.")
+        raise HTTPException(
+            status_code=400,
+            detail="Upload a document first."
+        )
 
     api_key = os.getenv("GEMINI_API_KEY")
 
     if not api_key:
-        raise HTTPException(500, "Gemini API key not configured.")
+        raise HTTPException(
+            status_code=500,
+            detail="Gemini API key not configured."
+        )
 
     try:
         relevant_docs = vector_store.similarity_search(
-            data.question, k=4
+            data.question,
+            k=4
         )
 
         context = "\n\n".join(
@@ -154,6 +220,25 @@ Provide a clear and helpful answer.
 
         response = llm.invoke(prompt)
 
+        answer_text = response.content
+
+        if isinstance(answer_text, list):
+            answer_text = "\n".join(
+                part.get("text", "")
+                if isinstance(part, dict)
+                else str(part)
+                for part in answer_text
+            )
+
+        elif isinstance(answer_text, dict):
+            answer_text = answer_text.get(
+                "text",
+                str(answer_text)
+            )
+
+        else:
+            answer_text = str(answer_text)
+
         references = [
             {
                 "filename": doc.metadata["filename"],
@@ -164,9 +249,12 @@ Provide a clear and helpful answer.
 
         return {
             "question": data.question,
-            "answer": response.content,
+            "answer": answer_text,
             "references": references
         }
 
     except Exception as e:
-        raise HTTPException(500, str(e))
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )
